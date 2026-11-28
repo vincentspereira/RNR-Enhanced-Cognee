@@ -567,6 +567,56 @@ class RememberKeyGuardTests(ProviderRequestHarness):
         self.assertEqual(body["fact_key"], "rule.probe.abcdefgh.123456")
 
 
+class RefusedKeyErrorTextTests(ProviderRequestHarness):
+    """A refused key must not be advertised as retryable: nothing was sent."""
+
+    CONTENT = "Invented summary for a synthetic regression test."
+
+    def _remember(self, **overrides):
+        args = {"content": self.CONTENT, "category": "summary",
+                "idempotency_key": "synthetic-idempotency-key"}
+        args.update(overrides)
+        return json.loads(self.provider.handle_tool_call("enhanced_remember", args))
+
+    def _assert_not_sent_text(self, result, field):
+        text = result["error"]
+        self.assertTrue(text.startswith("Memory request was not sent:"), text)
+        self.assertIn(field, text)
+        self.assertNotIn("retry the same key", text)
+        self.assertIn("privacy guard", text)
+        self.assertIn("No success was acknowledged.", text)
+
+    def test_tripping_idempotency_key_error_text_drops_the_retry_advice(self):
+        result = self._remember(idempotency_key=PrivacyGuardKeyPatternTests.REAL_KEY)
+        self.assertEqual(self.client.calls, [])
+        self._assert_not_sent_text(result, "idempotency_key")
+
+    def test_tripping_fact_key_error_text_drops_the_retry_advice(self):
+        result = self._remember(fact_key="fact.key.20261115-20261115")
+        self.assertEqual(self.client.calls, [])
+        self._assert_not_sent_text(result, "fact_key")
+
+
+class GenericErrorTextTests(ProviderRequestHarness):
+    """Every other failure keeps the original generic text, retry advice included."""
+
+    class RefusingClient:
+        def request(self, method, path, body=None):
+            raise plugin.MemoryTransportError("refused", status_code=422)
+
+    def test_ordinary_transport_failure_keeps_the_generic_text(self):
+        self.provider._client = self.RefusingClient()
+        result = json.loads(self.provider.handle_tool_call(
+            "enhanced_remember", {"content": "Invented summary.", "category": "summary",
+                                  "idempotency_key": "synthetic-idempotency-key"}))
+        self.assertEqual(result["error"],
+                         "Memory request failed or was refused. No success was acknowledged; "
+                         "check status and retry the same key.")
+        self.assertIn("retry the same key", result["error"])
+        self.assertEqual(result["status_code"], 422)
+        self.assertFalse(result["clarification_required"])
+
+
 class ServiceDetailPassThroughTests(ProviderRequestHarness):
     """HTTP 409 keeps the service's own reason and names the privacy guard."""
 

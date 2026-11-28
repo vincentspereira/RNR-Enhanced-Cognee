@@ -546,7 +546,15 @@ class EnhancedCogneeProvider(MemoryProvider):
                     self._cache.clear()
             return json.dumps(value, ensure_ascii=True)
         except (ValueError, KeyError, TypeError, MemoryTransportError) as exc:
-            return json.dumps({"error": "Memory request failed or was refused. No success was acknowledged; check status and retry the same key.",
+            # A key the guard refuses never left this process, so telling the model to
+            # retry the same key would contradict the hint that offers a replacement.
+            if isinstance(exc, KeyTripsPrivacyGuard):
+                message = ("Memory request was not sent: %s matches the memory service's privacy guard. "
+                           "No success was acknowledged." % exc.field)
+            else:
+                message = ("Memory request failed or was refused. No success was acknowledged; "
+                           "check status and retry the same key.")
+            return json.dumps({"error": message,
                                "validation_hint": _hint_for(exc),
                                "service_detail": getattr(exc, "detail", None),
                                "clarification_required": getattr(exc, "clarification_required", False),
