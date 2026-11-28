@@ -9,18 +9,24 @@ Rules R1 to R8 and the accepted shapes come from the service validator
 Hermes-Bot-Fleet/verification/fleet-health-check-2026-11-28/plugin-fix/.
 """
 import importlib.util
+import io
 import itertools
 import json
+import random
+import re
 import sys
 import tempfile
 import types
 import unittest
+import uuid
 from pathlib import Path
+from urllib.error import HTTPError
 
 PACKAGE = "enhanced_cognee_plugin_under_test"
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "enhanced_cognee"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONTRACTS = REPO_ROOT / "src" / "memory_contracts.py"
+ADMISSION = REPO_ROOT / "src" / "security" / "memory_admission.py"
 HERMES_HOME = {"path": Path(tempfile.gettempdir()) / "synthetic-hermes-home"}
 VALID_URI = "https://example.invalid/sources/document-1"
 URI_PREFIX = "https://example.invalid/"
@@ -31,6 +37,28 @@ try:  # The cross-check needs the service's own pydantic model.
     PYDANTIC_AVAILABLE = True
 except Exception:  # pragma: no cover - depends on the interpreter
     PYDANTIC_AVAILABLE = False
+
+
+def _load_admission_module():
+    """Load the service's guard by file path; it imports only json and re."""
+    spec = importlib.util.spec_from_file_location("memory_admission_under_test_for_keys", ADMISSION)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+    return module
+
+
+try:  # The parity check needs the service's own guard implementation.
+    if not ADMISSION.is_file():
+        raise FileNotFoundError(str(ADMISSION))
+    ADMISSION_MODULE = _load_admission_module()
+    ADMISSION_AVAILABLE = True
+except Exception:  # pragma: no cover - depends on the checkout
+    ADMISSION_MODULE = None
+    ADMISSION_AVAILABLE = False
 
 
 def uri_of_length(length):
@@ -298,27 +326,23 @@ class HintTests(unittest.TestCase):
                 self.assertIsNone(plugin._hint_for(exc))
 
 
-class RequestPathTests(unittest.TestCase):
-    """Exact request bodies for save (POST) and change (PATCH), one test per table row."""
+class ProviderRequestHarness(unittest.TestCase):
+    """Provider wired to a recording fake client; synthetic home, no network."""
 
-    SAVE_CONTENT = "Invented summary for a synthetic regression test."
-    CHANGE_CONTENT = "Invented correction for a synthetic regression test."
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, path, body=None):
+            self.calls.append({"method": method, "path": path, "body": body})
+            return {"record_id": "synthetic-record", "version": 1}
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="evidence-normalise-")
         self.addCleanup(self.temp.cleanup)
         home = Path(self.temp.name).resolve()
         HERMES_HOME["path"] = home
-
-        class FakeClient:
-            def __init__(self):
-                self.calls = []
-
-            def request(self, method, path, body=None):
-                self.calls.append({"method": method, "path": path, "body": body})
-                return {"record_id": "synthetic-record", "version": 1}
-
-        self.client = FakeClient()
+        self.client = self.FakeClient()
         self.provider = plugin.EnhancedCogneeProvider()
         self.provider._client = self.client
         self.provider._home = home
@@ -326,6 +350,13 @@ class RequestPathTests(unittest.TestCase):
         self.provider._primary = True
         self.provider._human_turn = True
         self.provider._capture_policy = "selected"
+
+
+class RequestPathTests(ProviderRequestHarness):
+    """Exact request bodies for save (POST) and change (PATCH), one test per table row."""
+
+    SAVE_CONTENT = "Invented summary for a synthetic regression test."
+    CHANGE_CONTENT = "Invented correction for a synthetic regression test."
 
     def _remember(self, evidence=ABSENT):
         args = {"content": self.SAVE_CONTENT, "category": "summary",
@@ -410,6 +441,208 @@ class RequestPathTests(unittest.TestCase):
         call = self._only_call()
         self.assertEqual(call["body"], self._change_body({}))
         self.assertEqual(len(result["normalised_evidence"]), 2)
+
+
+class PrivacyGuardKeyPatternTests(unittest.TestCase):
+    """The service's four personal-details patterns as applied to caller-written keys."""
+
+    REAL_KEY = "fleet.lesson.idea-mine-wave0b-customerfeedbackanalyst.20261115-20261115"
+
+    def test_real_15_november_key_trips_and_the_clock_time_variant_does_not(self):
+        self.assertTrue(plugin._key_trips_guard(self.REAL_KEY))
+        self.assertFalse(plugin._key_trips_guard(self.REAL_KEY + "T120000Z"))
+
+    def test_fleet_shapes_and_letter_only_keys_do_not_trip(self):
+        for key in ("fleet-hc-2026-11-28-HC797198", "diag-abcdefgh-20261128-1",
+                    "rule.probe.abcdefgh.123456", "lettersandhyphensonly"):
+            with self.subTest(key=key):
+                self.assertFalse(plugin._key_trips_guard(key))
+
+    def test_twelve_digits_do_not_trip_and_thirteen_do(self):
+        self.assertFalse(plugin._key_trips_guard("task-123456789012"))
+        self.assertTrue(plugin._key_trips_guard("task-1234567890123"))
+
+    def test_phone_shape_and_e_mail_shape_and_keywords_trip(self):
+        for key in ("task-2026-1101-1234", "someone@example.invalid", "home address follow-up"):
+            with self.subTest(key=key):
+                self.assertTrue(plugin._key_trips_guard(key))
+
+    def test_non_string_keys_never_trip(self):
+        for value in (None, 5, {"key": "20261115-20261115"}, ["20261115-20261115"]):
+            with self.subTest(value=repr(value)):
+                self.assertFalse(plugin._key_trips_guard(value))
+
+    def test_two_hundred_replacement_keys_do_not_trip(self):
+        for _ in range(200):
+            key = "retry-" + uuid.uuid4().hex[:12]
+            with self.subTest(key=key):
+                self.assertFalse(plugin._key_trips_guard(key))
+
+
+def _generated_keys(count=240, seed=20261128):
+    """Seeded keys built from letters, digits, hyphens, spaces and dots only."""
+    rng = random.Random(seed)
+    words = ("fleet", "probe", "rule", "diag", "batch", "note", "audit", "sync",
+             "hold", "mark", "check", "round")
+    separators = ("-", ".", " ")
+
+    def digits(low, high):
+        return "".join(rng.choice("0123456789") for _ in range(rng.randint(low, high)))
+
+    keys = [PrivacyGuardKeyPatternTests.REAL_KEY,
+            PrivacyGuardKeyPatternTests.REAL_KEY + "T120000Z",
+            "fleet-hc-2026-11-28-HC797198", "diag-abcdefgh-20261128-1", "rule.probe.abcdefgh.123456"]
+    for _ in range(count):
+        parts = []
+        for _ in range(rng.randint(2, 5)):
+            roll = rng.random()
+            if roll < 0.45:
+                parts.append(rng.choice(words))
+            elif roll < 0.65:
+                parts.append(digits(1, 18))
+            elif roll < 0.8:
+                parts.append("%04d-%02d-%02d" % (rng.randint(2000, 2030), rng.randint(1, 12), rng.randint(1, 28)))
+            elif roll < 0.9:
+                parts.append("%d-%d-%d" % (rng.randint(1000, 9999), rng.randint(100, 9999), rng.randint(100, 9999)))
+            else:
+                parts.append("".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(rng.randint(2, 15))))
+        keys.append(rng.choice(separators).join(parts))
+    return keys
+
+
+@unittest.skipUnless(ADMISSION_AVAILABLE, "src/security/memory_admission.py is not importable")
+class KeyGuardParityTests(unittest.TestCase):
+    """The plugin's key check agrees with the service's own guard on generated keys."""
+
+    def test_generated_keys_agree_with_the_service_guard(self):
+        keys = _generated_keys()
+        self.assertGreaterEqual(len(keys), 200)
+        for key in keys:
+            with self.subTest(key=key):
+                self.assertEqual(plugin._key_trips_guard(key),
+                                 ADMISSION_MODULE.contains_private_details(json.dumps([key])))
+
+
+class RememberKeyGuardTests(ProviderRequestHarness):
+    """A key that trips the guard is refused before any request is sent."""
+
+    CONTENT = "Invented summary for a synthetic regression test."
+
+    def _remember(self, **overrides):
+        args = {"content": self.CONTENT, "category": "summary",
+                "idempotency_key": "synthetic-idempotency-key"}
+        args.update(overrides)
+        return json.loads(self.provider.handle_tool_call("enhanced_remember", args))
+
+    def test_tripping_idempotency_key_sends_nothing_and_offers_a_replacement(self):
+        result = self._remember(idempotency_key=PrivacyGuardKeyPatternTests.REAL_KEY)
+        self.assertEqual(self.client.calls, [])
+        self.assertIsNone(result["status_code"])
+        self.assertFalse(result["clarification_required"])
+        self.assertIsNone(result["service_detail"])
+        hint = result["validation_hint"]
+        self.assertIn("privacy guard", hint)
+        self.assertIn("nothing was sent", hint)
+        self.assertIn("reuse that replacement key", hint.lower())
+        replacement = re.search(r"retry-[0-9a-f]{12}", hint)
+        self.assertIsNotNone(replacement, hint)
+        self.assertFalse(plugin._key_trips_guard(replacement.group(0)))
+
+    def test_tripping_fact_key_sends_nothing_and_says_it_is_optional(self):
+        result = self._remember(fact_key="fact.key.20261115-20261115")
+        self.assertEqual(self.client.calls, [])
+        self.assertIsNone(result["status_code"])
+        hint = result["validation_hint"]
+        self.assertIn("fact_key", hint)
+        self.assertIn("privacy guard", hint)
+        self.assertIn("nothing was sent", hint)
+        self.assertIn("optional", hint)
+
+    def test_keys_that_do_not_trip_still_send_the_unchanged_payload(self):
+        self._remember(idempotency_key="fleet-hc-2026-11-28-HC797198",
+                       fact_key="rule.probe.abcdefgh.123456")
+        self.assertEqual(len(self.client.calls), 1)
+        body = self.client.calls[0]["body"]
+        self.assertEqual(body["idempotency_key"], "fleet-hc-2026-11-28-HC797198")
+        self.assertEqual(body["fact_key"], "rule.probe.abcdefgh.123456")
+
+
+class ServiceDetailPassThroughTests(ProviderRequestHarness):
+    """HTTP 409 keeps the service's own reason and names the privacy guard."""
+
+    DETAIL = "Please clarify a sanitized summary before automatic storage of private details"
+
+    class RefusingClient:
+        def __init__(self, detail):
+            self.detail = detail
+            self.calls = 0
+
+        def request(self, method, path, body=None):
+            self.calls += 1
+            raise plugin.MemoryTransportError(
+                "Memory request refused (HTTP 409); no success was acknowledged",
+                clarification_required=True, status_code=409, detail=self.detail)
+
+    def _remember(self, detail):
+        self.provider._client = self.RefusingClient(detail)
+        return json.loads(self.provider.handle_tool_call(
+            "enhanced_remember", {"content": "Invented summary.", "category": "summary",
+                                  "idempotency_key": "synthetic-idempotency-key"}))
+
+    def test_409_detail_reaches_the_model_with_a_guard_hint(self):
+        result = self._remember(self.DETAIL)
+        self.assertTrue(result["clarification_required"])
+        self.assertEqual(result["status_code"], 409)
+        self.assertEqual(result["service_detail"], self.DETAIL)
+        hint = result["validation_hint"]
+        self.assertIn("privacy guard", hint)
+        self.assertIn("13", hint)
+        self.assertIn("do not retry the same request", hint.lower())
+
+    def test_409_without_detail_reports_none_and_does_not_raise(self):
+        result = self._remember(None)
+        self.assertTrue(result["clarification_required"])
+        self.assertEqual(result["status_code"], 409)
+        self.assertIsNone(result["service_detail"])
+
+
+class ClientServiceDetailTests(unittest.TestCase):
+    """The transport keeps a bounded 409 detail and drops it for other statuses."""
+
+    def _client_refused_with(self, code, body):
+        client = plugin.MemoryClient("http://127.0.0.1:28080", "synthetic-token-value")
+
+        class RefusingOpener:
+            def open(self, request, timeout=None):
+                raise HTTPError(request.full_url, code, "Refused", {}, io.BytesIO(body))
+
+        client.opener = RefusingOpener()
+        return client
+
+    def _refusal(self, code, body):
+        client = self._client_refused_with(code, body)
+        with self.assertRaises(plugin.MemoryTransportError) as caught:
+            client.request("POST", "/v1/memories", {"content": "synthetic"})
+        return caught.exception
+
+    def test_http_409_keeps_the_detail_up_to_two_hundred_characters(self):
+        detail = "Please clarify " + "x" * 300
+        error = self._refusal(409, json.dumps({"clarification_required": True, "detail": detail}).encode())
+        self.assertEqual(error.status_code, 409)
+        self.assertTrue(error.clarification_required)
+        self.assertEqual(error.detail, detail[:200])
+
+    def test_http_409_without_a_string_detail_keeps_none(self):
+        for body in ({"clarification_required": True},
+                     {"clarification_required": True, "detail": 7},
+                     {"clarification_required": True, "detail": None}):
+            with self.subTest(body=body):
+                self.assertIsNone(self._refusal(409, json.dumps(body).encode()).detail)
+
+    def test_other_status_codes_do_not_keep_the_detail(self):
+        error = self._refusal(500, json.dumps({"clarification_required": False, "detail": "internal"}).encode())
+        self.assertEqual(error.status_code, 500)
+        self.assertIsNone(error.detail)
 
 
 def _generated_cases():

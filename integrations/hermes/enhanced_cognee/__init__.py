@@ -85,6 +85,35 @@ class InvalidKnowledgeLinks(ValueError):
             "For remember, retry the same idempotency key; for correct, keep the expected_version.")
 
 
+# The four "personal details" patterns the memory service applies to a whole save
+# payload. Copied verbatim from src/security/memory_admission.py (_PERSONAL), which
+# is the source of truth; keep them in step with that file.
+_PERSONAL_PATTERNS = (
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    re.compile(r"\b(?:\d[ -]?){13,19}\b"),
+    re.compile(r"\b(?:passport|national insurance|social security|home address|medical diagnosis)\b", re.I),
+    re.compile(r"(?:\+\d{1,3}[ -]?)?(?:\(?\d{3,5}\)?[ -])\d{3,4}[ -]\d{3,4}\b"),
+)
+
+
+def _key_trips_guard(value):
+    """True when a caller-written key holds text the service's privacy guard refuses.
+
+    The service screens the whole save payload as one JSON list, so a key matching
+    any of these patterns makes it answer HTTP 409 before storing anything.
+    """
+    return isinstance(value, str) and any(pattern.search(value) for pattern in _PERSONAL_PATTERNS)
+
+
+class KeyTripsPrivacyGuard(ValueError):
+    """A caller-written key matches the service's privacy guard; nothing was sent."""
+
+    def __init__(self, field, replacement_key=None):
+        super().__init__("%s matches the memory service's privacy guard; nothing was sent" % field)
+        self.field = field
+        self.replacement_key = replacement_key
+
+
 def _validate_declared_links(args):
     links = args.get("knowledge_links")
     if links is None:
@@ -183,6 +212,14 @@ def _normalise_evidence(evidence):
 def _hint_for(exc):
     if isinstance(exc, InvalidKnowledgeLinks):
         return InvalidKnowledgeLinks.hint
+    if isinstance(exc, KeyTripsPrivacyGuard):
+        if exc.field == "idempotency_key":
+            return ("idempotency_key looks like a long number, a phone number or an e-mail address to the "
+                    "memory service's privacy guard, so nothing was sent. Retry with this replacement key: %s. "
+                    "Reuse that replacement key if the retry times out." % exc.replacement_key)
+        return ("fact_key looks like a long number, a phone number or an e-mail address to the memory "
+                "service's privacy guard, so nothing was sent. Remove the long number from fact_key, or omit "
+                "fact_key (it is optional), then retry.")
     if getattr(exc, "status_code", None) == 422:
         return ("The memory service judged a field invalid without naming it. Check category, fact_key "
                 "(lowercase letters, digits, dot, colon, hyphen, underscore), unknown evidence fields "
@@ -191,6 +228,12 @@ def _hint_for(exc):
                 "summary), evidence.source_uri (a full http(s) URL with a host and no user name, "
                 "password, '?' query or '#' fragment) and evidence spans (span_start and span_end "
                 "together with a source_id, span_start below span_end, or neither).")
+    if getattr(exc, "clarification_required", False):
+        return ("The memory service's privacy guard refused this request as containing private details. "
+                "Check content, idempotency_key, fact_key and knowledge_links for an e-mail address, a run "
+                "of 13 or more digits, a phone-number shape, or the keywords the service treats as personal "
+                "(passport, national insurance, social security, home address, medical diagnosis). Do not "
+                "retry the same request unchanged.")
     return None
 
 
@@ -448,6 +491,13 @@ class EnhancedCogneeProvider(MemoryProvider):
                 raise ValueError("Bot-authored turns cannot authorize memory writes")
             if tool_name in ("enhanced_remember", "enhanced_correct"):
                 _validate_declared_links(args)
+            if tool_name == "enhanced_remember":
+                # Keys are caller-written and the service screens them as payload text.
+                # Refuse before sending; never rewrite a key silently.
+                if _key_trips_guard(args.get("idempotency_key")):
+                    raise KeyTripsPrivacyGuard("idempotency_key", "retry-" + uuid.uuid4().hex[:12])
+                if _key_trips_guard(args.get("fact_key")):
+                    raise KeyTripsPrivacyGuard("fact_key")
             if tool_name == "enhanced_clarify":
                 self._record_clarification(journal, args["record_id"], True)
                 return json.dumps({"clarification_required": True, "record_id": args["record_id"],
@@ -498,6 +548,7 @@ class EnhancedCogneeProvider(MemoryProvider):
         except (ValueError, KeyError, TypeError, MemoryTransportError) as exc:
             return json.dumps({"error": "Memory request failed or was refused. No success was acknowledged; check status and retry the same key.",
                                "validation_hint": _hint_for(exc),
+                               "service_detail": getattr(exc, "detail", None),
                                "clarification_required": getattr(exc, "clarification_required", False),
                                "status_code": getattr(exc, "status_code", None)})
 
