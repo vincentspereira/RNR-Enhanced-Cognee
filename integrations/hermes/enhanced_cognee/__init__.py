@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 from contextlib import contextmanager
 import json
+import math
 import os
 import re
 import stat
@@ -107,38 +108,75 @@ def _validate_declared_links(args):
                 raise InvalidKnowledgeLinks()
 
 
-def _normalise_evidence(evidence):
-    """Drop optional evidence fields the memory service refuses without naming them.
+EVIDENCE_KEYS = frozenset({"kind", "source_id", "source_uri", "source_sha256",
+                           "span_start", "span_end", "confidence"})
+EVIDENCE_KINDS = frozenset({"unclassified", "fact", "preference", "decision", "inference", "summary"})
 
-    Proven against the service on 2026-11-28 with 16 controlled requests. Each of these is
-    refused with HTTP 422 and the fixed text "Invalid memory fields; check the API contract":
-    a source_uri that is not a full http(s) URL (empty text included); span_start without
-    span_end; a span range that is empty or reversed (span_start not below span_end). A model
-    cannot recover from that message and repeats the identical call. A missing or null evidence
-    is returned as an empty dict so the caller's default source evidence applies.
-    Returns the evidence to send and a list of plain notes for the caller.
+
+def _valid_source_uri(value):
+    """Mirror the service's source_uri rule, using urlsplit exactly as it does."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 2000:
+        return False
+    if any(ord(char) < 33 for char in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        return (parts.scheme in ("http", "https") and bool(parts.hostname)
+                and not parts.username and not parts.password
+                and not parts.query and not parts.fragment)
+    except ValueError:
+        return False
+
+
+def _normalise_evidence(evidence):
+    """Drop evidence content the memory service refuses without naming it.
+
+    The service validates this object with MemoryEvidence in src/memory_contracts.py, which
+    accepts seven keys only. Its refusals were confirmed on 2026-11-28 with 20 live requests:
+    each returns HTTP 422 and the fixed text "Invalid memory fields; check the API contract",
+    which a model cannot recover from. This function never changes *whether* evidence is
+    present: absent and null are returned unchanged, an empty object stays an empty object,
+    and only the content of an object is cleaned. Returns the evidence to send and plain notes.
     """
-    if evidence is None or not isinstance(evidence, dict):
-        return {}, ["evidence was missing or null: the default source evidence was applied"]
-    normalised, notes = dict(evidence), []
-    uri = normalised.get("source_uri")
-    if uri is not None:
-        valid = isinstance(uri, str) and 1 <= len(uri) <= 2000 and not any(ch.isspace() for ch in uri)
+    if evidence is None:
+        return None, []
+    if not isinstance(evidence, dict):
+        return {}, ["evidence dropped: the memory service accepts an object, null, or no evidence"]
+    normalised, notes = {}, []
+    for key, value in evidence.items():
+        if key not in EVIDENCE_KEYS:
+            notes.append("%s dropped: the memory service accepts seven evidence keys only" % key)
+            continue
+        if key == "span_start" or key == "span_end":
+            continue
+        if key == "kind":
+            valid = isinstance(value, str) and value in EVIDENCE_KINDS
+            note = "kind dropped: use unclassified, fact, preference, decision, inference or summary"
+        elif key == "source_id":
+            valid = isinstance(value, str) and 1 <= len(value) <= 200
+            note = "source_id dropped: give text of 1 to 200 characters, or none"
+        elif key == "source_uri":
+            valid = _valid_source_uri(value)
+            note = ("source_uri dropped: give a full http(s) URL with a host and no user name, "
+                    "password, query or fragment, or none")
+        elif key == "source_sha256":
+            valid = isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+            note = "source_sha256 dropped: give exactly 64 lower-case hex characters, or none"
+        else:
+            valid = (type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1)
+            note = "confidence dropped: give a number from 0 to 1, or none"
         if valid:
-            try:
-                parts = urlsplit(uri)
-                valid = parts.scheme in ("http", "https") and bool(parts.hostname)
-            except ValueError:
-                valid = False
-        if not valid:
-            del normalised["source_uri"]
-            notes.append("source_uri dropped: the memory service accepts a full http(s) URL only, or none")
-    if "span_start" in normalised or "span_end" in normalised:
-        start, end = normalised.get("span_start"), normalised.get("span_end")
-        if not (type(start) is int and type(end) is int and 0 <= start < end):
-            normalised.pop("span_start", None)
-            normalised.pop("span_end", None)
-            notes.append("span_start/span_end dropped: give both, with span_start below span_end, or neither")
+            normalised[key] = value
+        else:
+            notes.append(note)
+    if "span_start" in evidence or "span_end" in evidence:
+        start, end = evidence.get("span_start"), evidence.get("span_end")
+        if (type(start) is int and type(end) is int and 0 <= start < end
+                and isinstance(normalised.get("source_id"), str) and normalised["source_id"]):
+            normalised["span_start"], normalised["span_end"] = start, end
+        else:
+            notes.append("span_start/span_end dropped: give both with a source_id and "
+                         "span_start below span_end, or neither")
     return normalised, notes
 
 
@@ -147,9 +185,12 @@ def _hint_for(exc):
         return InvalidKnowledgeLinks.hint
     if getattr(exc, "status_code", None) == 422:
         return ("The memory service judged a field invalid without naming it. Check category, fact_key "
-                "(lowercase letters, digits, dot, colon, hyphen, underscore), evidence.source_uri "
-                "(a full http(s) URL, or none) and evidence spans (both span_start and span_end, "
-                "with span_start below span_end, or neither).")
+                "(lowercase letters, digits, dot, colon, hyphen, underscore), unknown evidence fields "
+                "(only kind, source_id, source_uri, source_sha256, span_start, span_end and confidence "
+                "are accepted), evidence.kind (unclassified, fact, preference, decision, inference or "
+                "summary), evidence.source_uri (a full http(s) URL with a host and no user name, "
+                "password, '?' query or '#' fragment) and evidence spans (span_start and span_end "
+                "together with a source_id, span_start below span_end, or neither).")
     return None
 
 
@@ -422,9 +463,7 @@ class EnhancedCogneeProvider(MemoryProvider):
             elif tool_name == "enhanced_remember":
                 selected = dict(args)
                 selected.setdefault("evidence", {"kind": "summary", "source_id": self._session or "hermes_session"})
-                selected["evidence"], notes = _normalise_evidence(selected.get("evidence"))
-                if not selected["evidence"]:
-                    selected["evidence"] = {"kind": "summary", "source_id": self._session or "hermes_session"}
+                selected["evidence"], notes = _normalise_evidence(selected["evidence"])
                 value = self._client.request("POST", "/v1/memories", dict(selected, metadata={
                     "session_id": self._session, "write_origin": "hermes_selected_tool" if self._capture_policy == "selected" else "hermes_explicit_tool"}))
                 if notes and isinstance(value, dict):
@@ -435,10 +474,9 @@ class EnhancedCogneeProvider(MemoryProvider):
                     value = self._client.request("GET", "/v1/memories/" + ident)
                 else:
                     body = {k: v for k, v in args.items() if k != "record_id"}
+                    notes = []
                     if "evidence" in body:
                         body["evidence"], notes = _normalise_evidence(body["evidence"])
-                        if not body["evidence"]:
-                            body.pop("evidence")
                     confirmation = body.pop("user_confirmation_quote", "")
                     if args["record_id"] in self._pending_clarifications:
                         normalized = " ".join(str(confirmation).casefold().split())
@@ -449,6 +487,8 @@ class EnhancedCogneeProvider(MemoryProvider):
                     path = "/v1/memories/" + ident
                     value = self._client.request("POST" if tool_name == "enhanced_retract" else "PATCH",
                                                  path + ("/retract" if tool_name == "enhanced_retract" else ""), body)
+                    if notes and isinstance(value, dict):
+                        value["normalised_evidence"] = notes
                     if args["record_id"] in self._pending_clarifications:
                         self._record_clarification(journal, args["record_id"], False)
             if write:
