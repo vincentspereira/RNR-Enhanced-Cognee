@@ -15,7 +15,7 @@ import threading
 import unicodedata
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from agent.memory_provider import MemoryProvider, RecallStatus, is_trivial_prompt
 from agent.secret_scope import get_secret
@@ -105,6 +105,52 @@ def _validate_declared_links(args):
             endpoint = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
             if not endpoint or endpoint not in span:
                 raise InvalidKnowledgeLinks()
+
+
+def _normalise_evidence(evidence):
+    """Drop optional evidence fields the memory service refuses without naming them.
+
+    Proven against the service on 2026-11-28 with 16 controlled requests. Each of these is
+    refused with HTTP 422 and the fixed text "Invalid memory fields; check the API contract":
+    a source_uri that is not a full http(s) URL (empty text included); span_start without
+    span_end; a span range that is empty or reversed (span_start not below span_end). A model
+    cannot recover from that message and repeats the identical call. A missing or null evidence
+    is returned as an empty dict so the caller's default source evidence applies.
+    Returns the evidence to send and a list of plain notes for the caller.
+    """
+    if evidence is None or not isinstance(evidence, dict):
+        return {}, ["evidence was missing or null: the default source evidence was applied"]
+    normalised, notes = dict(evidence), []
+    uri = normalised.get("source_uri")
+    if uri is not None:
+        valid = isinstance(uri, str) and 1 <= len(uri) <= 2000 and not any(ch.isspace() for ch in uri)
+        if valid:
+            try:
+                parts = urlsplit(uri)
+                valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+            except ValueError:
+                valid = False
+        if not valid:
+            del normalised["source_uri"]
+            notes.append("source_uri dropped: the memory service accepts a full http(s) URL only, or none")
+    if "span_start" in normalised or "span_end" in normalised:
+        start, end = normalised.get("span_start"), normalised.get("span_end")
+        if not (type(start) is int and type(end) is int and 0 <= start < end):
+            normalised.pop("span_start", None)
+            normalised.pop("span_end", None)
+            notes.append("span_start/span_end dropped: give both, with span_start below span_end, or neither")
+    return normalised, notes
+
+
+def _hint_for(exc):
+    if isinstance(exc, InvalidKnowledgeLinks):
+        return InvalidKnowledgeLinks.hint
+    if getattr(exc, "status_code", None) == 422:
+        return ("The memory service judged a field invalid without naming it. Check category, fact_key "
+                "(lowercase letters, digits, dot, colon, hyphen, underscore), evidence.source_uri "
+                "(a full http(s) URL, or none) and evidence spans (both span_start and span_end, "
+                "with span_start below span_end, or neither).")
+    return None
 
 
 class EnhancedCogneeProvider(MemoryProvider):
@@ -376,14 +422,23 @@ class EnhancedCogneeProvider(MemoryProvider):
             elif tool_name == "enhanced_remember":
                 selected = dict(args)
                 selected.setdefault("evidence", {"kind": "summary", "source_id": self._session or "hermes_session"})
+                selected["evidence"], notes = _normalise_evidence(selected.get("evidence"))
+                if not selected["evidence"]:
+                    selected["evidence"] = {"kind": "summary", "source_id": self._session or "hermes_session"}
                 value = self._client.request("POST", "/v1/memories", dict(selected, metadata={
                     "session_id": self._session, "write_origin": "hermes_selected_tool" if self._capture_policy == "selected" else "hermes_explicit_tool"}))
+                if notes and isinstance(value, dict):
+                    value["normalised_evidence"] = notes
             else:
                 ident = quote(str(args["record_id"]), safe="")
                 if tool_name == "enhanced_get":
                     value = self._client.request("GET", "/v1/memories/" + ident)
                 else:
                     body = {k: v for k, v in args.items() if k != "record_id"}
+                    if "evidence" in body:
+                        body["evidence"], notes = _normalise_evidence(body["evidence"])
+                        if not body["evidence"]:
+                            body.pop("evidence")
                     confirmation = body.pop("user_confirmation_quote", "")
                     if args["record_id"] in self._pending_clarifications:
                         normalized = " ".join(str(confirmation).casefold().split())
@@ -402,7 +457,7 @@ class EnhancedCogneeProvider(MemoryProvider):
             return json.dumps(value, ensure_ascii=True)
         except (ValueError, KeyError, TypeError, MemoryTransportError) as exc:
             return json.dumps({"error": "Memory request failed or was refused. No success was acknowledged; check status and retry the same key.",
-                               "validation_hint": InvalidKnowledgeLinks.hint if isinstance(exc, InvalidKnowledgeLinks) else None,
+                               "validation_hint": _hint_for(exc),
                                "clarification_required": getattr(exc, "clarification_required", False),
                                "status_code": getattr(exc, "status_code", None)})
 
