@@ -226,6 +226,25 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual(normalised, {"kind": "fact", "confidence": value})
                 self.assertEqual(notes, [])
 
+    def test_r7_an_integer_too_large_to_convert_to_float_is_dropped_without_raising(self):
+        for value in (10 ** 400, -(10 ** 400)):
+            with self.subTest(sign="positive" if value > 0 else "negative"):
+                normalised, notes = plugin._normalise_evidence({"kind": "fact", "confidence": value})
+                self.assertEqual(normalised, {"kind": "fact"})
+                self.assertEqual(notes, ["confidence dropped: give a number from 0 to 1, or none"])
+
+    def test_r7_split_numeric_rule_keeps_integer_bounds_and_drops_bool_inf_and_nan(self):
+        for value in (0, 1, 0.5):
+            with self.subTest(kept=value):
+                normalised, notes = plugin._normalise_evidence({"kind": "fact", "confidence": value})
+                self.assertEqual(normalised, {"kind": "fact", "confidence": value})
+                self.assertEqual(notes, [])
+        for value in (True, float("inf"), float("nan")):
+            with self.subTest(dropped=repr(value)):
+                normalised, notes = plugin._normalise_evidence({"kind": "fact", "confidence": value})
+                self.assertEqual(normalised, {"kind": "fact"})
+                self.assertEqual(notes, ["confidence dropped: give a number from 0 to 1, or none"])
+
     def test_r8_unknown_evidence_keys_are_dropped(self):
         normalised, notes = plugin._normalise_evidence({"kind": "fact", "note": "invented"})
         self.assertEqual(normalised, {"kind": "fact"})
@@ -414,6 +433,17 @@ class RequestPathTests(ProviderRequestHarness):
         call = self._only_call()
         self.assertEqual(call["body"], self._save_body({"kind": "fact"}))
         self.assertEqual(len(result["normalised_evidence"]), 2)
+
+    def test_save_with_a_huge_integer_confidence_drops_the_field_and_still_sends(self):
+        for value in (10 ** 400, -(10 ** 400)):
+            with self.subTest(sign="positive" if value > 0 else "negative"):
+                self.client.calls.clear()
+                result = self._remember({"kind": "fact", "confidence": value})
+                call = self._only_call()
+                self.assertEqual(call["body"], self._save_body({"kind": "fact"}))
+                self.assertNotIn("confidence", call["body"]["evidence"])
+                self.assertEqual(result["normalised_evidence"],
+                                 ["confidence dropped: give a number from 0 to 1, or none"])
 
     # Change rows.
 

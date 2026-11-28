@@ -192,7 +192,10 @@ def _normalise_evidence(evidence):
             valid = isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
             note = "source_sha256 dropped: give exactly 64 lower-case hex characters, or none"
         else:
-            valid = (type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1)
+            if type(value) is int:
+                valid = 0 <= value <= 1
+            else:
+                valid = type(value) is float and math.isfinite(value) and 0 <= value <= 1
             note = "confidence dropped: give a number from 0 to 1, or none"
         if valid:
             normalised[key] = value
