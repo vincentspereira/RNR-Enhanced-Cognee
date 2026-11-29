@@ -39,8 +39,8 @@ pyyaml==6.0.3                      # YAML parsing
 structlog>=25.2.0,<26              # Matches the core project requirement
 rich>=13.8.0,<14.0                 # Rich console output (must be >=13.8 for typer 0.25.x)
 prometheus-client==0.25.0          # Prometheus metrics
-opentelemetry-api==1.45.1          # Patched tracing API; keep SDK cohort aligned
-opentelemetry-sdk==1.45.1
+opentelemetry-api==1.45.2          # CVE-2026-126360 ReDoS fix; keep SDK cohort aligned
+opentelemetry-sdk==1.45.2
 
 # Data Processing and Analysis
 numpy==1.26.4                      # Numerical computing
