@@ -29,12 +29,14 @@ def stage():
 def test_exact_c14_payload(stage):
     assert stage is not None, 'stage-only helper is not implemented'
     manifest = stage.load_manifest(MANIFEST.read_bytes())
-    assert manifest['source_commit'] == 'c14f595ccd53f432b455b16f116765d9aa6c9a14'
+    # Payload refreshed 2026-11-29 to f02359059f: the c14 base plus the
+    # llm_budget ancestor-walk fix and the 2026-11-06 memory_daemon nsfix.
+    assert manifest['source_commit'] == 'f02359059fade848036f3b6786c7ceb315af0c6b'
     assert len(manifest['files']) == 8
     for row in manifest['files']:
         assert hashlib.sha256((ROOT / row['path']).read_bytes()).hexdigest() == row['new_sha256']
     added = [r['path'] for r in manifest['files'] if r['old_sha256'] is None]
-    assert added == ['src/llm_budget.py']
+    assert added == []
 
 
 @pytest.mark.parametrize('attack', [

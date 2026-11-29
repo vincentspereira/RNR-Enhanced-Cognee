@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,7 +62,10 @@ def test_renew_validates_receipt_and_uses_system_isolated_python(renewal, monkey
 
 
 def test_main_continues_after_timeout_and_atomically_publishes_state(renewal, monkeypatch, tmp_path):
+    # Sandbox the gateway-host guard too: the test host is not Ubuntu-Hermes.
     monkeypatch.setattr(renewal.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(renewal.os, "uname",
+                        lambda: SimpleNamespace(nodename="Ubuntu-Hermes"))
     monkeypatch.setattr(renewal, "profiles", lambda: ["default", "web-researcher"])
     monkeypatch.setattr(renewal, "HOME", tmp_path)
     monkeypatch.setattr(renewal, "PROVISIONER", tmp_path / "provisioner.py")
@@ -144,7 +148,11 @@ def test_trusted_path_checks_ancestors_owner_mode_and_symlinks(renewal, tmp_path
 
 
 def test_runtime_preflight_is_before_any_profile_access(renewal, monkeypatch):
+    # The gateway-host guard runs first in main(); satisfy it in the sandbox,
+    # then assert the runtime preflight still precedes any profile access.
     monkeypatch.setattr(renewal.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(renewal.os, "uname",
+                        lambda: SimpleNamespace(nodename="Ubuntu-Hermes"))
     checked = []
     def refuse():
         checked.append("preflight")

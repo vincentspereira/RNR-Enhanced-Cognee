@@ -41,19 +41,26 @@ class TokenBudget:
     def _secure_path(self, *, create=False):
         """Never truncate, follow links, or use an externally writable directory.
 
-        Trust the service UID and root, not other local users. A private ancestor
-        may shield intermediate group-readable directories, but the immediate
-        database directory must itself be service-owned and private.
+        Trust the service UID and root, not other local users. Ancestors are
+        inspected from the database directory upward; once a service-owned,
+        group/world-inaccessible ancestor is seen, it shields every shallower
+        directory (a world-writable /tmp above a private test or namespace
+        directory cannot tamper with what it cannot enter). Directories below
+        that shield must still be service-owned and not group/world-writable.
+        The immediate database directory must itself be service-owned and
+        private.
         """
         try:
             if ".." in self.path.parts:
                 raise OSError
             uid = os.geteuid()
             private = False
-            for directory in reversed(self.path.parents):
+            for directory in self.path.parents:
                 info = directory.lstat()
+                if private:
+                    continue
                 if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid)
-                        or (info.st_mode & 0o022 and not private)):
+                        or info.st_mode & 0o022):
                     raise OSError
                 if info.st_uid == uid and not info.st_mode & 0o077:
                     private = True

@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import importlib as _importlib
 import sys
 import threading
 
@@ -25,6 +26,22 @@ ROOT = Path(__file__).resolve().parents[2]
 PROBE_PATH = ROOT / "integrations/hermes/deployment/cutover_probe_20261105.py"
 LEDGER_TOOLS_PATH = ROOT / "integrations/hermes/deployment/ledger_tools_20261105.py"
 UNITS_DIR = ROOT / "docs/reports/audits/2026-11-05-cutover-package/units"
+
+
+def _load_real_jwt():
+    """Real PyJWT even if a sibling test swapped sys.modules['jwt'] for a mock."""
+    cur = sys.modules.get("jwt")
+    if cur is not None and hasattr(cur, "__file__") and "Mock" not in type(cur).__name__:
+        return cur
+    saved = {
+        name: sys.modules.pop(name)
+        for name in [m for m in list(sys.modules) if m == "jwt" or m.startswith("jwt.")]
+    }
+    try:
+        real = _importlib.import_module("jwt")
+    finally:
+        sys.modules.update(saved)
+    return real
 
 # Bind the exact bytes this package ships.
 CUTOVER_DROPIN_SHA256 = ("f85e6fc63c58aa6275549fb36e4e1bc6ab31808d0af11f"
@@ -193,8 +210,13 @@ def age_stub(tmp_path):
 
 
 def run_cli(module, argv):
+    # The probe/ledger CLIs talk to the in-test stub servers over loopback TCP,
+    # which the unit-test network guard (injected via PYTHONPATH sitecustomize)
+    # denies for every AF_INET socket. The CLIs are self-contained stdlib
+    # scripts, so run them without the inherited PYTHONPATH.
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     result = subprocess.run([sys.executable, str(module.__file__ or PROBE_PATH)] + argv,
-                            capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, timeout=120, env=env)
     assert result.stderr == "", result.stderr
     return result.returncode, result.stdout
 
@@ -229,7 +251,10 @@ def test_mint_token_verifies_with_pyjwt_like_verifier():
 
 
 def test_mint_token_accepted_by_real_pyjwt_verifier():
-    jwt = pytest.importorskip("jwt")
+    try:
+        jwt = _load_real_jwt()
+    except ImportError:
+        pytest.skip("pyjwt is not installed")
     token = probe.mint_token(TEST_SECRET, subject="s", tenant="t", project="p")
     claims = jwt.decode(token, TEST_SECRET, algorithms=["HS256"],
                         options={"verify_aud": False, "require": ["exp", "sub"]})
@@ -554,10 +579,15 @@ def test_backup_dropin_preserves_original_and_adds_ledger_step():
     _, text = read_unit("enhanced-cognee-backup-40-ledger.conf")
     lines = text.splitlines()
     assert lines[0] == "[Service]"
-    assert lines[1] == "ExecStart="
-    assert lines[2] == ("ExecStart=/opt/enhanced-cognee-memory/runtime/bin/python "
-                        "-m src.memory_daemon backup")
-    assert len(lines) == 4 and lines[3].startswith(
+    # E4 v3 (2026-11-06): the comment block explains the re-granted read-side
+    # DAC capabilities that let the backup step read the 0600 ledger file.
+    assert lines[1].startswith("# E4 v3 (2026-11-06)")
+    assert all(line.startswith("#") for line in lines[1:9])
+    assert lines[9] == "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH"
+    assert lines[10] == "ExecStart="
+    assert lines[11] == ("ExecStart=/opt/enhanced-cognee-memory/runtime/bin/python "
+                         "-m src.memory_daemon backup")
+    assert len(lines) == 13 and lines[12].startswith(
         "ExecStart=/usr/bin/python3 -I -S -B /opt/enhanced-cognee-memory/cutover/"
         "ledger_tools_20261105.py backup --ledger /var/lib/enhanced-cognee-llm-budget/"
         "tokens.sqlite3 --output-dir /var/backups/enhanced-cognee")

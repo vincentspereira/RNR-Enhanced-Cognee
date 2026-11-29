@@ -111,9 +111,9 @@ SOURCE_HASHES = {
 MODULE_HASHES = {
     "src/ingestion.py": "b814d10674a13ac6e7ed8f1be7de5eec5ae215109dafd85bf524d6f6ba94c32b",
     "src/llm_summarize.py": "e78c3c7fae47afe6c6228d6cab7b45387fb375f8c07ca37261a606e79a4010ae",
-    "src/llm_budget.py": "81a4ddc2ef5aee073b814a428a112cabe3536f4e83cbd7a0e15c83522b8d10a7",
+    "src/llm_budget.py": "5ed58261012b0612e0c0137fadc67fdbdaf6d5b34f481aba62ac361429aaafda",
     "src/memory_api.py": "4f125fb6d01719440a0b6c614a7767bbe386c73756b19e232e1fd481a7b64dda",
-    "src/memory_daemon.py": "c0e97e285e30232467207e767a66dff2201e9041b62aeee07cada3619ee65d20",
+    "src/memory_daemon.py": "51aec2e30944fc197a2352070e4b111d823ad92ec5c5db64c3b4742b5a03a344",
     "src/memory_library.py": "9ca8bec14760ca2793b175bf69d088ed1a78eb9a5a06a94a744929ec3aa4ef2f",
     "src/memory_queries.py": "be051d645535239d57677a8a9d05bf47929d9c80f5e49d3e3884ea47e9c275a3",
     "src/security/enterprise_auth.py": "78cf82b8d052c74438dc85b9b24393128e837dbb8bfee78eda8146dbef66ae1e",
