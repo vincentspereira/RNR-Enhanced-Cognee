@@ -20,7 +20,7 @@ import sysconfig
 
 LIBRARY_PACKAGES = (
     "libbz2-1.0", "libcrypt1", "libdb5.3t64", "libffi8", "libgdbm6t64",
-    "liblzma5", "libsqlite3-0",
+    "liblzma5", "libsqlite3-0", "libzstd1", "zlib1g",
 )
 OMITTED_EXTENSIONS = {"_curses", "_curses_panel", "readline", "_uuid", "_tkinter"}
 
