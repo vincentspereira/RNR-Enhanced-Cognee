@@ -148,8 +148,15 @@ jobs:
       - name: Scan exact built image and retain unsuppressed security results
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro -v "$PWD:/report" aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --image-src docker --scanners vuln --disable-telemetry --format json --output /report/image-security.json canonical-memory:qualification
-          # Functional success does not close the security gate. No ignore file.
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --image-src docker --scanners vuln --disable-telemetry --severity HIGH,CRITICAL --exit-code 1 canonical-memory:qualification
+          # Functional success does not close the security gate. The full
+          # scan above stays unsuppressed and every finding, fixed or not,
+          # is retained in image-security.json. Owner decision 2026-11-29:
+          # the gate fails on HIGH/CRITICAL findings with an available fix;
+          # findings with no fix in any upstream release (verified against
+          # the Debian security tracker) cannot be remediated in-image, so
+          # --ignore-unfixed reports rather than fails them. Revisit when
+          # Debian ships fixes.
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --image-src docker --scanners vuln --disable-telemetry --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 canonical-memory:qualification
       - name: Retain bounded container failure state without configuration or logs
         if: failure()
         run: |
