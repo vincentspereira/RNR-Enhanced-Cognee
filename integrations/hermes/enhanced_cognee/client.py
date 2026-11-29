@@ -8,10 +8,12 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 class MemoryTransportError(RuntimeError):
-    def __init__(self, message, *, clarification_required=False, status_code=None):
+    def __init__(self, message, *, clarification_required=False, status_code=None, detail=None):
         super().__init__(message)
         self.clarification_required = clarification_required
         self.status_code = status_code
+        # The service's own refusal text, kept only when it is a bounded string.
+        self.detail = detail[:200] if isinstance(detail, str) else None
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -52,14 +54,19 @@ class MemoryClient:
                 return result
         except HTTPError as exc:
             clarify = False
+            detail = None
             try:
                 error = json.loads(exc.read(4096))
-                clarify = isinstance(error, dict) and error.get("clarification_required") is True
+                if isinstance(error, dict):
+                    clarify = error.get("clarification_required") is True
+                    if exc.code == 409:
+                        detail = error.get("detail")
             except (ValueError, OSError):
                 pass
             finally:
                 exc.close()
             raise MemoryTransportError(f"Memory request refused (HTTP {exc.code}); no success was acknowledged",
-                                       clarification_required=clarify, status_code=exc.code) from None
+                                       clarification_required=clarify, status_code=exc.code,
+                                       detail=detail) from None
         except (URLError, TimeoutError, OSError, ValueError):
             raise MemoryTransportError("Memory service unavailable; retry with the same idempotency key") from None
