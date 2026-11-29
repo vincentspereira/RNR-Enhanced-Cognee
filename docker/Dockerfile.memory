@@ -11,7 +11,10 @@ WORKDIR /app
 # Pin the corrected library version; only its library payload/inventory reaches
 # the final image. APT verifies the repository signatures and package hashes.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade liblzma5=5.8.1-1+deb13u2
+    && apt-get install -y --no-install-recommends --only-upgrade \
+       liblzma5=5.8.1-1+deb13u2 \
+       libzstd1=1.5.7+dfsg-1+deb13u1 \
+       zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1
 COPY requirements-build.lock /app/
 RUN pip install --no-cache-dir --require-hashes -r requirements-build.lock
 COPY requirements-index.lock /app/
